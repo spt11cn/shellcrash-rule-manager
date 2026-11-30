@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.2"
+VERSION = "2.3"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 
@@ -51,6 +51,12 @@ def any_run_active():
         return bool(SESS.get("busy"))
 
 
+def touch_page():
+    """页面发来的任何请求都说明页面还在：刷新心跳并撤销待执行的退出。"""
+    STATE["last_ping"] = time.time()
+    STATE["page_closed"] = None
+
+
 def shutdown_app(delay=0.5):
     def _do():
         time.sleep(delay)
@@ -63,26 +69,27 @@ def shutdown_app(delay=0.5):
     threading.Thread(target=_do, daemon=True).start()
 
 
-def watchdog(idle=180):
+def watchdog(idle=1800):
     """守护：页面关闭即退出（前端 pagehide 发 /api/bye 置 page_closed）。
-    - 收到 bye 后延迟 3 秒退出，若期间页面又发来 ping（例如刷新/重开）则撤销退出。
-    - 任务执行中不退出；无任务时若心跳超过 idle 秒（浏览器崩溃等）也兜底退出。"""
+    - 收到 bye 后延迟 10 秒退出（新版页面加载后会立即 ping，刷新不会误关）。
+    - 任务执行中不退出；无任务时若长时间没有页面请求（浏览器崩溃等）才兜底退出。
+    - idle 取 1800 秒：浏览器会节流甚至冻结后台标签页的定时器，设短了会在页面
+      还开着的时候把后台误杀，表现为页面顶部弹「后台服务已退出」。"""
     while True:
         time.sleep(1)
         if STATE["httpd"] is None:
             continue
         now = time.time()
-        # 正在执行任务：刷新心跳、撤销关闭请求，绝不退出
+        # 正在执行任务：只刷新心跳，不退出；page_closed 保留，任务结束再判断
         if any_run_active():
             STATE["last_ping"] = now
-            STATE["page_closed"] = None
             continue
-        # 页面明确关闭：等 3 秒（给刷新/重开留窗口），仍无心跳则退出
+        # 页面明确关闭：等 10 秒（给刷新/重开留窗口），仍无页面请求则退出
         pc = STATE.get("page_closed")
-        if pc is not None and now - pc > 3:
+        if pc is not None and now - pc > 10:
             shutdown_app(0)
             return
-        # 兜底：长时间无心跳（浏览器崩溃、未发出 bye）也退出
+        # 兜底：长时间无页面请求（浏览器崩溃、未发出 bye）也退出
         if now - STATE["last_ping"] > idle:
             shutdown_app(0)
             return
@@ -972,8 +979,7 @@ class Handler(BaseHTTPRequestHandler):
                         .replace("__TOKEN__", TOKEN))
             return self._send(200, html, "text/html; charset=utf-8")
         if self.path.startswith("/api/ping"):
-            STATE["last_ping"] = time.time()
-            STATE["page_closed"] = None  # 有新心跳=页面仍在，撤销待执行的关闭
+            touch_page()  # 有新心跳=页面仍在，撤销待执行的关闭
             with SESS_LOCK:
                 conn = bool(SESS.get("connected"))
             return self._send(200, {"app": APP_NAME, "version": VERSION,
@@ -987,6 +993,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             return self._send(403, {"error": "无权限"})
         if self.path.startswith("/api/state"):
+            touch_page()  # 页面加载/刷新都会先取状态，说明页面还在
             saved = cfg_load()
             saved.pop("pwd_enc", None)
             return self._send(200, {
@@ -1007,6 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True})
         if not self._auth():
             return self._send(403, {"error": "无权限"})
+        touch_page()  # 页面发起的操作，说明页面还在
         body = self._body()
         p = self.path
 
@@ -1483,7 +1491,7 @@ function svcLost(on){
     if(b)return;
     b=document.createElement('div');b.id='svcLost';
     b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:9999;background:#b91c1c;color:#fff;padding:11px 18px;font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25)';
-    b.innerHTML='后台服务已退出，当前操作未完成。请重新双击「ShellCrash规则管理器.exe」，页面会自动恢复。';
+    b.innerHTML='后台服务已退出，当前操作未完成。重新双击「ShellCrash规则管理器.exe」即可恢复，配置文件与已保存的规则不会丢失。';
     document.body.insertBefore(b,document.body.firstChild);
   }else if(b){b.remove()}
 }
@@ -1508,6 +1516,8 @@ function hide(id){$(id).className='msg'}
 
 (async function init(){
   try{
+    // 页面一加载就报到：刷新时上一次 pagehide 发的 bye 会被这里撤销
+    await fetch('/api/ping').catch(()=>{});
     const s=await api('/api/state');
     const c=s.cfg||{};
     $('host').value=c.host||'192.168.1.100';
@@ -1782,9 +1792,14 @@ async function doExit(){
   try{await api('/api/exit',{})}catch(e){}
   document.body.innerHTML='<div style="padding:40px;text-align:center;color:#6b7280">程序已退出，可以关闭此窗口。</div>';
 }
-setInterval(()=>{fetch('/api/ping').then(()=>svcLost(false)).catch(()=>svcLost(true))},5000);
+let _lost=0;
+setInterval(()=>{fetch('/api/ping').then(()=>{_lost=0;svcLost(false)}).catch(()=>{if(++_lost>=2)svcLost(true)})},5000);
+// 切回这个标签页时立刻报到：后台标签页的定时器会被浏览器节流，回来先补一次心跳
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'){fetch('/api/ping').then(()=>{_lost=0;svcLost(false)}).catch(()=>{})}
+});
 // 页面关闭/刷新时通知后台。sendBeacon 能保证在页面卸载时可靠发出。
-// 刷新场景：pagehide 发 bye → 新页面加载后 ping 会撤销，不会误关。
+// 刷新场景：pagehide 发 bye → 新页面 init() 第一件事就是 ping，撤销退出（watchdog 留了 10 秒窗口）。
 function sendBye(){
   try{ if(navigator.sendBeacon){navigator.sendBeacon('/api/bye','')} }catch(e){}
   try{ fetch('/api/bye',{method:'POST',keepalive:true}).catch(()=>{}) }catch(e){}

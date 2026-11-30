@@ -29,7 +29,7 @@
 ## 下载
 
 - 本仓库 [`dist/ShellCrashRuleManager.exe`](dist/ShellCrashRuleManager.exe)
-- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.2**）
+- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.3**）
 
 校验（可选）：
 
@@ -37,7 +37,7 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.2 的 SHA256：`0e095d223862177d607488bcdd8e2a548c8a266b6ff79b689874ddf59f470db9`
+v2.3 的 SHA256：`b2c4726772e45d983100ee1f6ecfe9345ee7433f3751321898e35ca3266b33e6`
 
 ## 使用
 
