@@ -16,6 +16,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import socket
 import sys
@@ -34,18 +35,45 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.3"
+VERSION = "2.4"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 
 SESS = {"client": None, "cfg": {}, "connected": False}
 SESS_LOCK = threading.RLock()
-STATE = {"last_ping": time.time(), "httpd": None, "port": 0, "page_closed": None}
+BEAT_LOCK = threading.Lock()
+# beats 里挂着的是「页面当前打开着的长连接」。连接不断 = 页面一定还在（标签页被冻结也不影响，
+# 浏览器冻结的只是 JS 定时器，TCP 连接照旧），因此不会再把还开着的页面误判成已关闭。
+STATE = {"last_ping": time.time(), "httpd": None, "port": 0, "page_closed": None,
+         "beats": {}, "beat_seen": False, "inflight": 0, "exiting": False}
+
+EXIT_GRACE = 10     # 收到 bye 且长连接已断，再等这么久（留给刷新/重开）才退出
+BEAT_SILENCE = 15   # 没收到 bye（标签页被直接杀掉/浏览器崩掉）但连接已断，等这么久再退出
 
 
 # ============================================================
 # 通用工具
 # ============================================================
+def applog(msg):
+    """轻量运行日志，便于排查「后台服务意外退出」。超过 256KB 自动只留尾部。"""
+    try:
+        p = os.path.join(os.path.dirname(cfg_path()), "app.log")
+        line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+        with BEAT_LOCK:
+            try:
+                if os.path.exists(p) and os.path.getsize(p) > 256 * 1024:
+                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                        tail = f.readlines()[-800:]
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.writelines(tail)
+            except Exception:
+                pass
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
 def any_run_active():
     with SESS_LOCK:
         return bool(SESS.get("busy"))
@@ -60,6 +88,7 @@ def touch_page():
 def shutdown_app(delay=0.5):
     def _do():
         time.sleep(delay)
+        STATE["exiting"] = True
         try:
             if STATE.get("httpd"):
                 STATE["httpd"].shutdown()
@@ -70,27 +99,49 @@ def shutdown_app(delay=0.5):
 
 
 def watchdog(idle=1800):
-    """守护：页面关闭即退出（前端 pagehide 发 /api/bye 置 page_closed）。
-    - 收到 bye 后延迟 10 秒退出（新版页面加载后会立即 ping，刷新不会误关）。
-    - 任务执行中不退出；无任务时若长时间没有页面请求（浏览器崩溃等）才兜底退出。
-    - idle 取 1800 秒：浏览器会节流甚至冻结后台标签页的定时器，设短了会在页面
-      还开着的时候把后台误杀，表现为页面顶部弹「后台服务已退出」。"""
+    """守护：页面真的关掉了才退出。
+
+    判断依据从「定时器心跳」换成「长连接是否还在」（/api/beat）：
+      · 页面开着 → 始终挂着一条 beat 连接，哪怕标签页被浏览器冻结（JS 定时器暂停）
+        也不会退出，所以不会再出现「页面明明还开着却提示后台服务已退出」。
+      · 页面关掉 → 浏览器立刻断开 socket，服务端 select 能马上读到 EOF，
+        等 EXIT_GRACE 秒（给刷新留窗口）后退出，关网页即退。
+      · 正在执行任务 / 有请求在途 → 一律不退出。
+    """
     while True:
-        time.sleep(1)
+        time.sleep(0.5)
         if STATE["httpd"] is None:
             continue
         now = time.time()
-        # 正在执行任务：只刷新心跳，不退出；page_closed 保留，任务结束再判断
         if any_run_active():
             STATE["last_ping"] = now
             continue
-        # 页面明确关闭：等 10 秒（给刷新/重开留窗口），仍无页面请求则退出
+        with BEAT_LOCK:
+            alive_beats = len(STATE["beats"])
+        if alive_beats:
+            # 有页面挂着长连接：一定不退出，并持续续命（不清 page_closed：
+            # 万一是刷新时误发的 bye，等连接真的断了再立刻退出）
+            STATE["last_ping"] = now
+            continue
+        if STATE["inflight"] > 0:
+            STATE["last_ping"] = now
+            continue
+        quiet = now - STATE["last_ping"]
         pc = STATE.get("page_closed")
-        if pc is not None and now - pc > 10:
+        if STATE["beat_seen"]:
+            limit = EXIT_GRACE if pc is not None else BEAT_SILENCE
+            if quiet > limit:
+                applog("退出：页面长连接已断开，%.0fs 无任何请求（bye=%s）"
+                       % (quiet, "是" if pc is not None else "否"))
+                shutdown_app(0)
+                return
+        elif pc is not None and now - pc > EXIT_GRACE:
+            # 老页面没有长连接心跳，只靠 bye 判断
+            applog("退出：页面已关闭（bye 后 %.1fs 无新请求）" % (now - pc))
             shutdown_app(0)
             return
-        # 兜底：长时间无页面请求（浏览器崩溃、未发出 bye）也退出
-        if now - STATE["last_ping"] > idle:
+        if quiet > idle:
+            applog("退出：空闲 %.0fs" % quiet)
             shutdown_app(0)
             return
 
@@ -972,7 +1023,53 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _beat(self):
+        """长连接心跳：请求挂住不返回，直到页面关闭（socket EOF）或程序退出。
+
+        相比定时器心跳，这里判断的是「页面的 TCP 连接还在不在」：
+        标签页被浏览器冻结/预览面板切到后台时，JS 定时器会暂停，但连接不会断，
+        所以页面开着就绝不会被误判成已关闭。页面一关，浏览器立即断开连接，
+        select 马上可读且 recv 返回 b''，据此立刻认定页面已走。
+        """
+        tok = secrets.token_hex(6)
+        STATE["beat_seen"] = True
+        STATE["last_ping"] = time.time()
+        with BEAT_LOCK:
+            STATE["beats"][tok] = time.time()
+        try:
+            while not STATE.get("exiting"):
+                try:
+                    r, _, _ = select.select([self.connection], [], [], 0.5)
+                except Exception:
+                    break
+                if not r:
+                    continue
+                try:
+                    chunk = self.connection.recv(1, socket.MSG_PEEK)
+                except Exception:
+                    chunk = b""
+                if not chunk:
+                    break  # EOF：页面已关闭
+                break  # 收到意外数据（正常不会发生），收尾重连
+        finally:
+            with BEAT_LOCK:
+                STATE["beats"].pop(tok, None)
+            STATE["last_ping"] = time.time()
+        try:
+            self._send(200, {"ok": True})
+        except Exception:
+            pass
+
     def do_GET(self):
+        if self.path.startswith("/api/beat"):
+            return self._beat()
+        STATE["inflight"] += 1
+        try:
+            return self._get()
+        finally:
+            STATE["inflight"] -= 1
+
+    def _get(self):
         if self.path in ("/", "/index.html"):
             html = (PAGE.replace("__APP_NAME__", APP_NAME)
                         .replace("__VERSION__", VERSION)
@@ -982,8 +1079,11 @@ class Handler(BaseHTTPRequestHandler):
             touch_page()  # 有新心跳=页面仍在，撤销待执行的关闭
             with SESS_LOCK:
                 conn = bool(SESS.get("connected"))
+            with BEAT_LOCK:
+                beats = len(STATE["beats"])
             return self._send(200, {"app": APP_NAME, "version": VERSION,
-                                    "port": STATE.get("port"), "connected": conn})
+                                    "port": STATE.get("port"), "connected": conn,
+                                    "beats": beats})
         if self.path.startswith("/api/bye"):
             # 页面关闭信号。无需鉴权（sendBeacon 不能带自定义 header）。
             # 只记录时间，由 watchdog 延迟退出；若期间新页面 ping 则撤销。
@@ -1011,7 +1111,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/bye"):
             if STATE.get("page_closed") is None:
                 STATE["page_closed"] = time.time()
+            applog("收到页面关闭信号 bye")
             return self._send(200, {"ok": True})
+        STATE["inflight"] += 1
+        try:
+            return self._post()
+        finally:
+            STATE["inflight"] -= 1
+
+    def _post(self):
         if not self._auth():
             return self._send(403, {"error": "无权限"})
         touch_page()  # 页面发起的操作，说明页面还在
@@ -1485,16 +1593,33 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
 const TOKEN='__TOKEN__';
 const $=id=>document.getElementById(id);
 let GROUPS=[], ALLGROUPS=[], ALLPROXIES=[];
-function svcLost(on){
-  let b=document.getElementById('svcLost');
-  if(on){
-    if(b)return;
-    b=document.createElement('div');b.id='svcLost';
-    b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:9999;background:#b91c1c;color:#fff;padding:11px 18px;font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25)';
-    b.innerHTML='后台服务已退出，当前操作未完成。重新双击「ShellCrash规则管理器.exe」即可恢复，配置文件与已保存的规则不会丢失。';
+function svcLost(on){setNet(on?'lost':'ok')}
+// 连接状态条：warn=短暂断连（自动重连中），lost=确认进程已退出。
+// 只有连续断连超过 12 秒才升级成红条，避免一次慢请求就误报「服务已退出」。
+let _netFailAt=0,_netState='ok';
+function setNet(state){
+  if(state===_netState)return;
+  _netState=state;
+  let b=document.getElementById('connBar');
+  if(state==='ok'){if(b)b.remove();return}
+  if(!b){
+    b=document.createElement('div');b.id='connBar';
+    b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:9999;color:#fff;padding:10px 18px;font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25);transition:background .3s';
     document.body.insertBefore(b,document.body.firstChild);
-  }else if(b){b.remove()}
+  }
+  if(state==='warn'){
+    b.style.background='#b45309';
+    b.textContent='与后台服务的连接中断，正在自动重连…';
+  }else{
+    b.style.background='#b91c1c';
+    b.textContent='后台服务已退出，当前操作未完成。重新双击「ShellCrash规则管理器.exe」即可恢复，配置文件与已保存的规则不会丢失。';
+  }
 }
+function netFail(){
+  if(!_netFailAt)_netFailAt=Date.now();
+  setNet((Date.now()-_netFailAt)/1000>=12?'lost':'warn');
+}
+function netOk(){_netFailAt=0;setNet('ok')}
 async function api(path,body){
   // 后端只有 /api/state 用 GET，其余业务接口(/api/groups、/api/rules 等)均为 POST。
   // 无参数调用也必须发 POST + 空 JSON，否则会命中 do_GET 的 404 → "not found"。
@@ -1504,9 +1629,9 @@ async function api(path,body){
   let r;
   try{
     r=await fetch(path,opt);
-    svcLost(false);
+    netOk();
   }catch(e){
-    svcLost(true);
+    netFail();
     throw new Error('后台服务未响应');
   }
   return await r.json();
@@ -1792,14 +1917,29 @@ async function doExit(){
   try{await api('/api/exit',{})}catch(e){}
   document.body.innerHTML='<div style="padding:40px;text-align:center;color:#6b7280">程序已退出，可以关闭此窗口。</div>';
 }
+// 主心跳：一条挂住不返回的长连接。页面开着，这条连接就在；页面一关，连接立刻断开，
+// 后台据此退出。标签页被冻结/切到后台都不影响这条连接，所以不会再把开着的页面误判为已关闭。
+(async function beatLoop(){
+  while(true){
+    try{await fetch('/api/beat',{cache:'no-store'})}catch(e){}
+    await new Promise(r=>setTimeout(r,500));
+  }
+})();
+// 定时 ping 只用来显示连接状态，顺带给后台补心跳
 let _lost=0;
-setInterval(()=>{fetch('/api/ping').then(()=>{_lost=0;svcLost(false)}).catch(()=>{if(++_lost>=2)svcLost(true)})},5000);
-// 切回这个标签页时立刻报到：后台标签页的定时器会被浏览器节流，回来先补一次心跳
+setInterval(()=>{
+  fetch('/api/ping',{cache:'no-store'}).then(r=>{
+    if(r.ok){_lost=0;netOk()}else{_lost++;netFail()}
+  }).catch(()=>{_lost++;netFail()});
+},5000);
+// 切回这个标签页时立刻报到（后台标签页的定时器会被浏览器节流）
 document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='visible'){fetch('/api/ping').then(()=>{_lost=0;svcLost(false)}).catch(()=>{})}
+  if(document.visibilityState==='visible'){
+    fetch('/api/ping',{cache:'no-store'}).then(()=>{_lost=0;netOk()}).catch(()=>{});
+  }
 });
-// 页面关闭/刷新时通知后台。sendBeacon 能保证在页面卸载时可靠发出。
-// 刷新场景：pagehide 发 bye → 新页面 init() 第一件事就是 ping，撤销退出（watchdog 留了 10 秒窗口）。
+// 关闭/刷新页面时告知后台。真正是否退出由后台按长连接断开判断，
+// 这里只是让「关网页→退出」更快一步；刷新时新页面会立刻重建连接，不会被误杀。
 function sendBye(){
   try{ if(navigator.sendBeacon){navigator.sendBeacon('/api/bye','')} }catch(e){}
   try{ fetch('/api/bye',{method:'POST',keepalive:true}).catch(()=>{}) }catch(e){}

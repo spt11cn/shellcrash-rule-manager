@@ -29,7 +29,7 @@
 ## 下载
 
 - 本仓库 [`dist/ShellCrashRuleManager.exe`](dist/ShellCrashRuleManager.exe)
-- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.3**）
+- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.4**）
 
 校验（可选）：
 
@@ -37,7 +37,7 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.3 的 SHA256：`b2c4726772e45d983100ee1f6ecfe9345ee7433f3751321898e35ca3266b33e6`
+v2.4 的 SHA256：`2642e48f77ffe4620ec7dcc716b26d056e249901fcd261bd21a24270897eef36`
 
 ## 使用
 
@@ -45,7 +45,7 @@ v2.3 的 SHA256：`b2c4726772e45d983100ee1f6ecfe9345ee7433f3751321898e35ca3266b3
 2. 填设备 IP、用户名、密码 → **连接**（OpenWrt / iStoreOS 免密设备密码留空即可）
 3. 自动扫描安装目录 → 核对路径是否识别正确（错了可手动切换）
 4. 管理策略组 / 规则，改完点「重启内核使…生效」
-5. **关闭网页即自动退出程序**，不用手动结束进程（刷新网页不会误关）
+5. **关闭网页即自动退出程序**，不用手动结束进程（刷新网页不会误关；标签页被冻结、切到后台也不会误退出）
 
 详细说明见 [`使用说明.md`](使用说明.md)。
 
