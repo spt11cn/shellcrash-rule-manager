@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.1"
+VERSION = "2.2"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 
@@ -881,9 +881,31 @@ def op_status(R, base, a):
     return st
 
 
+def _wait_ctrl(R, base, seconds=30):
+    """重启后等外置控制器恢复，避免前端紧接着刷新状态时报错。"""
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        try:
+            R._ctrl = None          # 重启后端口可能变化，重新读一次配置
+            R.http(base, "/version", timeout=4)
+            return True
+        except Exception:
+            time.sleep(1.5)
+    return False
+
+
 def op_restart(R, base, a):
-    out, err, rc = R.root("sh %s 2>&1" % shlex.quote((base or "/etc/ShellCrash") + "/start.sh restart"), 110)
-    return {"ok": rc == 0, "out": (out or "")[-600:], "err": (err or "")[-600:]}
+    base = base or "/etc/ShellCrash"
+    # 注意：只对路径加引号，restart 必须留在引号外，否则 sh 会把整串当成一个文件名
+    out, err, rc = R.root("sh %s restart 2>&1" % shlex.quote(base + "/start.sh"), 110)
+    msg = "\n".join(x for x in [(out or "").strip(), (err or "").strip()] if x)
+    if rc != 0:
+        tail = "；".join(x.strip() for x in msg.splitlines() if x.strip())[-300:]
+        return {"ok": False, "error": "返回码 %s%s" % (rc, ("：" + tail) if tail else ""),
+                "out": msg[-600:]}
+    ready = _wait_ctrl(R, base, 30)
+    return {"ok": True, "out": msg[-600:], "controller_ready": ready,
+            "hint": "内核已重启" if ready else "内核已重启，但外置控制器尚未恢复，请稍等几秒再刷新"}
 
 
 OPS_CLIENT = {"scan": op_scan, "groups": op_groups, "switch": op_switch,
@@ -1670,7 +1692,7 @@ async function doRestart(){
   show('ruleMsg','正在重启 ShellCrash 内核…','warn');
   const r=await api('/api/restart',{});
   $('btnRestart').disabled=false;
-  if(r.ok){show('ruleMsg','内核已重启，规则已生效。','ok');try{await loadStatus()}catch(e){};await loadInfo()}
+  if(r.ok){show('ruleMsg',r.hint||'内核已重启，规则已生效。','ok');try{await loadStatus()}catch(e){};try{await loadInfo()}catch(e){}}
   else show('ruleMsg','重启失败：'+(r.error||r.err||'未知'),'err');
 }
 // ---------- 自定义策略组 ----------
@@ -1753,7 +1775,7 @@ async function saveCgText(){
 }
 async function restartForGroups(){
   const r=await api('/api/restart',{});
-  if(r.ok){show('cgMsg','内核已重启，自定义策略组已生效。','ok');try{await loadStatus()}catch(e){};await loadInfo()}
+  if(r.ok){show('cgMsg',r.hint||'内核已重启，自定义策略组已生效。','ok');try{await loadStatus()}catch(e){};try{await loadInfo()}catch(e){}}
   else show('cgMsg','重启失败：'+(r.error||r.err||'未知'),'err');
 }
 async function doExit(){
