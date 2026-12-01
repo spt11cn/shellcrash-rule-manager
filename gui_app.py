@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.7"
+VERSION = "2.8"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
@@ -1129,6 +1129,19 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["page_closed"] = time.time()
             applog("收到页面关闭信号 bye")
             return self._send(200, {"ok": True})
+        # 浏览器侧的问题（fetch 被中断、脚本异常）服务端是看不到的，让页面主动报一份，
+        # 写进同一个 app.log，下次排查「后台服务未响应」就有据可查。
+        # 放在鉴权之前：页面可能已过期（403），仍要能上报。
+        if self.path.startswith("/api/log"):
+            try:
+                info = self._body()
+            except Exception:
+                info = {}
+            try:
+                applog("前端报告：" + json.dumps(info, ensure_ascii=False)[:500])
+            except Exception:
+                pass
+            return self._send(200, {"ok": True})
         STATE["inflight"] += 1
         try:
             return self._post()
@@ -1149,6 +1162,8 @@ class Handler(BaseHTTPRequestHandler):
             sudo_pwd = body.get("sudo_pwd") or pwd
             if not host or not user:
                 return self._send(400, {"error": "请填写 NAS 地址和用户名（免密登录可留空密码）"})
+            applog("连接开始 %s@%s 密码=%s" % (user, host, "有" if pwd else "空"))
+            t0 = time.time()
             with SESS_LOCK:
                 old = SESS.get("client")
                 if old:
@@ -1184,10 +1199,14 @@ class Handler(BaseHTTPRequestHandler):
                 rules = agent_call("rules", timeout=30)
                 with SESS_LOCK:
                     SESS["connected"] = True
+                applog("连接成功 %s@%s 用时 %.1fs 目录 %s"
+                       % (user, host, time.time() - t0, pick))
                 return self._send(200, {"ok": True, "info": info, "groups": groups,
                                         "rules": rules, "base": pick,
                                         "candidates": details})
             except Exception as e:
+                applog("连接失败 %s@%s 用时 %.1fs：%s"
+                       % (user, host, time.time() - t0, str(e)[:120]))
                 return self._send(200, {"ok": False, "error": friendly_error(e)})
 
         if p.startswith("/api/disconnect"):
@@ -1622,7 +1641,20 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
 const TOKEN='__TOKEN__';
 const TID='__TID__';   // 本页面对应的后台进程指纹；/api/ping 返回的不一致 = 后台换了进程
 let EXITING=false;     // 用户点了「退出程序」：之后不再提示后台已退出、也不再自动刷新
+let INFLIGHT=0;        // 在途请求数：>0 时不允许自动刷新，否则会把正在跑的请求掐断
 const $=id=>document.getElementById(id);
+// 把浏览器侧的错误写进后台日志（%APPDATA%\ShellCrashRuleManager\app.log），
+// 只发生在页面里的故障（fetch 被中断、脚本报错）否则永远查不到。
+function reportErr(kind,info){
+  try{
+    const body=JSON.stringify(Object.assign({kind:kind,tid:TID,ver:'__VERSION__',
+      t:new Date().toLocaleTimeString('zh-CN',{hour12:false})},info||{}));
+    fetch('/api/log',{method:'POST',keepalive:true,
+      headers:{'Content-Type':'application/json'},body:body}).catch(()=>{});
+  }catch(e){}
+}
+window.addEventListener('error',e=>reportErr('js-error',{msg:(e.message||'')+' @'+(e.filename||'')+':'+(e.lineno||'')}));
+window.addEventListener('unhandledrejection',e=>reportErr('js-reject',{msg:String((e.reason&&e.reason.message)||e.reason||'')}));
 let GROUPS=[], PENDING=[], ALLGROUPS=[], ALLPROXIES=[];
 function svcLost(on){setNet(on?'lost':'ok')}
 // 连接状态条：warn=短暂断连（自动重连中），lost=确认进程已退出。
@@ -1657,10 +1689,14 @@ function netFail(){
 function netOk(){_netFailAt=0;setNet('ok')}
 // 后台换成了新进程（重启过 exe）：旧页面的 TOKEN 已失效，唯一的办法是整页重载，
 // 重载会拿到新页面（带新 TOKEN），随后 init() 会自动恢复连接。
-let _reloading=false;
+let _reloading=false, _reloadTry=0;
 function reloadForRestart(why){
   if(_reloading)return;
+  // 有请求还没回来（例如正在连 NAS，要 3 秒多）就先等，别刷新把请求掐断：
+  // 浏览器会因此报「Failed to fetch」，页面只能显示「后台服务未响应」，很误导。
+  if(INFLIGHT>0&&_reloadTry<40){_reloadTry++;setTimeout(()=>reloadForRestart(why),500);return}
   _reloading=true;
+  _reloadTry=0;
   // 防刷新风暴：60 秒内最多自动刷新 3 次，超过就停在提示条上让用户手动处理
   let n=0,t=0;
   try{n=+(sessionStorage.getItem('wbReloadN')||0);t=+(sessionStorage.getItem('wbReloadT')||0)}catch(e){}
@@ -1687,12 +1723,19 @@ async function api(path,body,quiet){
   const opt={method:isGet?'GET':'POST',headers:{'X-Token':TOKEN}};
   if(!isGet){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body||{})}
   let r;
+  INFLIGHT++;   // 在途请求计数：有请求没回来时不要自动刷新页面（刷新会把请求掐断）
   try{
     r=await fetch(path,opt);
     netOk();
   }catch(e){
     if(!quiet)netFail();
-    throw new Error('后台服务未响应');
+    // fetch 被拒（网络中断、页面正在刷新、连接被重置…）只有浏览器知道原因，报给后台日志
+    reportErr('fetch-fail',{path:path,name:(e&&e.name)||'',msg:(e&&e.message)||''});
+    const err=new Error('后台服务未响应');
+    err.net=true;   // 标成网络错误，调用方可以据此重试
+    throw err;
+  }finally{
+    INFLIGHT--;
   }
   // 403 = 本页面的 TOKEN 已经不被这个后台认可，说明后台重启过（换了新进程）
   if(r.status===403&&!EXITING){
@@ -1757,16 +1800,31 @@ function setConnected(on){
 async function doConnect(){
   show('connMsg','正在连接 NAS…','warn');
   $('btnConn').disabled=true;
+  const payload=()=>({
+    host:$('host').value,user:$('user').value,pwd:$('pwd').value,
+    sudo_pwd:$('sudoPwd').value||$('pwd').value,remember:$('remember').checked
+  });
   try{
-    const r=await api('/api/connect',{
-      host:$('host').value,user:$('user').value,pwd:$('pwd').value,
-      sudo_pwd:$('sudoPwd').value||$('pwd').value,remember:$('remember').checked
-    });
+    let r;
+    try{
+      r=await api('/api/connect',payload());
+    }catch(e){
+      if(!e.net)throw e;
+      // 请求在浏览器这一层被掐断（页面刚好在刷新、连接被重置）。
+      // 连接是幂等的，等一秒自动重试一次，别让用户看到一句莫名的报错。
+      reportErr('connect-retry',{host:$('host').value});
+      show('connMsg','连接被中断，正在自动重试…','warn');
+      await new Promise(s=>setTimeout(s,1000));
+      r=await api('/api/connect',payload());
+    }
     if(!r.ok){show('connMsg',r.error||'连接失败','err');return}
     hide('connMsg');setConnected(true);
     renderScan(r.candidates||[],r.base||'');
     await loadAll();
-  }catch(e){show('connMsg','连接出错：'+e.message,'err')}
+  }catch(e){
+    show('connMsg','连接出错：'+e.message
+      +(e.net?'（点「连接」重试一次即可；连不上时才刷新页面）':''),'err')
+  }
   finally{$('btnConn').disabled=false}
 }
 function renderScan(list,cur){
