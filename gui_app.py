@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.6"
+VERSION = "2.7"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
@@ -705,8 +705,19 @@ def op_groups(R, base, a):
             groups.append({"name": name, "type": v.get("type"),
                            "now": v.get("now"), "all": v.get("all") or []})
     groups.sort(key=lambda x: x["name"])
-    return {"ok": True, "groups": groups, "controller": R.ctrl_str(base),
-            "count": len(groups)}
+    # 刚新建、还没重启内核的自定义策略组只写在 proxy-groups.yaml 里，
+    # 运行中的内核 /proxies 是看不到的。这里把它单独列出来（pending），
+    # 让「添加规则」的下拉能立刻选到，不必先重启一次才能选。
+    live = set(g["name"] for g in groups)
+    pending = []
+    try:
+        for nm in _cg_names(R.read_text(_cp(base))):
+            if nm not in live and nm not in pending:
+                pending.append(nm)
+    except Exception:
+        pass
+    return {"ok": True, "groups": groups, "pending": pending,
+            "controller": R.ctrl_str(base), "count": len(groups)}
 
 
 def op_switch(R, base, a):
@@ -1493,7 +1504,9 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
     <h2><span class="n">4</span>自定义策略组（yamls/proxy-groups.yaml）</h2>
     <div class="muted" style="margin-bottom:10px">
       新建的策略组写入 <code>proxy-groups.yaml</code>，重启内核后自动合并生效（订阅更新不会冲掉）。
-      成员可以是节点名或已有策略组名，可下拉选也可手填。
+      成员可以是节点名或已有策略组名，可下拉选也可手填。<br>
+      新建后可以<b>立刻</b>在下面「自定义规则」的策略组下拉里选到它（会标「待重启」），
+      但规则和策略组都要<b>重启内核一次</b>才真正生效，不必为「能选到」先重启一次。
     </div>
     <div class="two">
       <div>
@@ -1569,6 +1582,7 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
           <datalist id="groupList"></datalist>
           <button class="ghost sm" onclick="loadGroups(true)" title="从 NAS 重新读取策略组列表">刷新</button>
         </div>
+        <div class="muted" id="grpTip" style="display:none;margin-top:4px"></div>
         <div class="row" style="margin-top:6px">
           <input type="text" id="rNote" class="f1" placeholder="备注（可选）">
           <button onclick="addRule()">添加</button>
@@ -1609,7 +1623,7 @@ const TOKEN='__TOKEN__';
 const TID='__TID__';   // 本页面对应的后台进程指纹；/api/ping 返回的不一致 = 后台换了进程
 let EXITING=false;     // 用户点了「退出程序」：之后不再提示后台已退出、也不再自动刷新
 const $=id=>document.getElementById(id);
-let GROUPS=[], ALLGROUPS=[], ALLPROXIES=[];
+let GROUPS=[], PENDING=[], ALLGROUPS=[], ALLPROXIES=[];
 function svcLost(on){setNet(on?'lost':'ok')}
 // 连接状态条：warn=短暂断连（自动重连中），lost=确认进程已退出。
 // 刻意做得很"迟钝"：网络抖动（切标签页、预览面板切走、电脑睡眠唤醒、后台刚重启）
@@ -1845,10 +1859,24 @@ async function loadGroups(manual){
   const r=await api('/api/groups');
   if(!r.ok){if(manual)show('ruleMsg','刷新策略组失败：'+(r.error||'读取失败'),'err');return}
   GROUPS=r.groups||[];
+  PENDING=r.pending||[];
   ALLGROUPS=GROUPS.map(g=>g.name);
   const base=['DIRECT','REJECT'].concat(ALLGROUPS);
-  $('groupList').innerHTML=base.map(x=>'<option value="'+esc(x)+'"></option>').join('');
-  if(manual)show('ruleMsg','策略组下拉已刷新，共 '+GROUPS.length+' 个。','ok')
+  const opts=base.map(x=>'<option value="'+esc(x)+'"></option>');
+  // 已写进 proxy-groups.yaml 但内核还没加载的组也列出来，并标明「待重启」
+  PENDING.forEach(x=>opts.push('<option value="'+esc(x)+'" label="待重启内核生效"></option>'));
+  $('groupList').innerHTML=opts.join('');
+  const tip=$('grpTip');
+  if(tip){
+    if(PENDING.length){
+      tip.style.display='';
+      tip.innerHTML='⚠ 以下策略组已建好但内核还没加载，可以现在就选，<b>重启内核后才真正生效</b>：'+PENDING.map(esc).join('、');
+    }else{
+      tip.style.display='none';tip.innerHTML='';
+    }
+  }
+  if(manual)show('ruleMsg','策略组下拉已刷新：内核已加载 '+GROUPS.length+' 个'+
+    (PENDING.length?('，另有 '+PENDING.length+' 个待重启生效'):'')+'。','ok')
 }
 
 async function loadRules(){
@@ -1972,6 +2000,10 @@ async function addCgroup(){
     show('cgMsg','已新建「'+r.name+'」，'+r.hint+'（改动前已备份）','ok');
     $('cgName').value='';$('cgMembers').value='';
     await loadCgroups();
+    // 立刻把新组补进「添加规则」的下拉，不用重启就能选到
+    try{await loadGroups()}catch(e){}
+    // 组一变，顶部「可切换策略组 N 个」也会变，顺手刷新
+    try{await loadInfo()}catch(e){}
   }else show('cgMsg',r.error||'新建失败','err');
 }
 async function delCgroup(encName){
@@ -1988,7 +2020,7 @@ async function saveCgText(){
 }
 async function restartForGroups(){
   const r=await api('/api/restart',{});
-  if(r.ok){show('cgMsg',r.hint||'内核已重启，自定义策略组已生效。','ok');try{await loadStatus()}catch(e){};try{await loadInfo()}catch(e){}}
+  if(r.ok){show('cgMsg',r.hint||'内核已重启，自定义策略组已生效。','ok');try{await loadStatus()}catch(e){};try{await loadInfo()}catch(e){};try{await loadGroups()}catch(e){}}
   else show('cgMsg','重启失败：'+(r.error||r.err||'未知'),'err');
 }
 async function doExit(){
