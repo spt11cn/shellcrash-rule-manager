@@ -29,7 +29,7 @@
 ## 下载
 
 - 本仓库 [`dist/ShellCrashRuleManager.exe`](dist/ShellCrashRuleManager.exe)
-- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.4**）
+- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.5**）
 
 校验（可选）：
 
@@ -37,7 +37,7 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.4 的 SHA256：`2642e48f77ffe4620ec7dcc716b26d056e249901fcd261bd21a24270897eef36`
+v2.5 的 SHA256：`282be6440cfe5932992072e08a8d1552529cf027e468dd78df3baf795d06aa23`
 
 ## 使用
 
@@ -46,6 +46,7 @@ v2.4 的 SHA256：`2642e48f77ffe4620ec7dcc716b26d056e249901fcd261bd21a24270897ee
 3. 自动扫描安装目录 → 核对路径是否识别正确（错了可手动切换）
 4. 管理策略组 / 规则，改完点「重启内核使…生效」
 5. **关闭网页即自动退出程序**，不用手动结束进程（刷新网页不会误关；标签页被冻结、切到后台也不会误退出）
+6. **重新双击 exe 后旧页面会自动刷新并自动重连 NAS**，不用手动 F5 或重新点「连接」
 
 详细说明见 [`使用说明.md`](使用说明.md)。
 

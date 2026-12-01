@@ -12,6 +12,7 @@ ShellCrash 规则管理器
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -35,9 +36,12 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.4"
+VERSION = "2.5"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
+# 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
+# 旧页面发现自己的 TID 与后台不一致 = 后台已经换了一个新进程 → 自动刷新拿新页面。
+TID = hashlib.sha256(TOKEN.encode()).hexdigest()[:12]
 
 SESS = {"client": None, "cfg": {}, "connected": False}
 SESS_LOCK = threading.RLock()
@@ -1073,7 +1077,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             html = (PAGE.replace("__APP_NAME__", APP_NAME)
                         .replace("__VERSION__", VERSION)
-                        .replace("__TOKEN__", TOKEN))
+                        .replace("__TOKEN__", TOKEN)
+                        .replace("__TID__", TID))
             return self._send(200, html, "text/html; charset=utf-8")
         if self.path.startswith("/api/ping"):
             touch_page()  # 有新心跳=页面仍在，撤销待执行的关闭
@@ -1083,7 +1088,7 @@ class Handler(BaseHTTPRequestHandler):
                 beats = len(STATE["beats"])
             return self._send(200, {"app": APP_NAME, "version": VERSION,
                                     "port": STATE.get("port"), "connected": conn,
-                                    "beats": beats})
+                                    "tid": TID, "beats": beats})
         if self.path.startswith("/api/bye"):
             # 页面关闭信号。无需鉴权（sendBeacon 不能带自定义 header）。
             # 只记录时间，由 watchdog 延迟退出；若期间新页面 ping 则撤销。
@@ -1288,6 +1293,7 @@ def serve(port, open_browser=True):
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     threading.Thread(target=watchdog, daemon=True).start()
     print("%s v%s 已启动：%s" % (APP_NAME, VERSION, url))
+    applog("启动 v%s 端口 %d tid=%s" % (VERSION, port, TID))
     httpd.serve_forever()
 
 
@@ -1591,6 +1597,8 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
 
 <script>
 const TOKEN='__TOKEN__';
+const TID='__TID__';   // 本页面对应的后台进程指纹；/api/ping 返回的不一致 = 后台换了进程
+let EXITING=false;     // 用户点了「退出程序」：之后不再提示后台已退出、也不再自动刷新
 const $=id=>document.getElementById(id);
 let GROUPS=[], ALLGROUPS=[], ALLPROXIES=[];
 function svcLost(on){setNet(on?'lost':'ok')}
@@ -1612,7 +1620,7 @@ function setNet(state){
     b.textContent='与后台服务的连接中断，正在自动重连…';
   }else{
     b.style.background='#b91c1c';
-    b.textContent='后台服务已退出，当前操作未完成。重新双击「ShellCrash规则管理器.exe」即可恢复，配置文件与已保存的规则不会丢失。';
+    b.textContent='后台服务未在运行。双击「ShellCrash规则管理器.exe」后本页面会自动刷新恢复，配置文件与已保存的规则不会丢失。';
   }
 }
 function netFail(){
@@ -1620,6 +1628,30 @@ function netFail(){
   setNet((Date.now()-_netFailAt)/1000>=12?'lost':'warn');
 }
 function netOk(){_netFailAt=0;setNet('ok')}
+// 后台换成了新进程（重启过 exe）：旧页面的 TOKEN 已失效，唯一的办法是整页重载，
+// 重载会拿到新页面（带新 TOKEN），随后 init() 会自动恢复连接。
+let _reloading=false;
+function reloadForRestart(why){
+  if(_reloading)return;
+  _reloading=true;
+  // 防刷新风暴：60 秒内最多自动刷新 3 次，超过就停在提示条上让用户手动处理
+  let n=0,t=0;
+  try{n=+(sessionStorage.getItem('wbReloadN')||0);t=+(sessionStorage.getItem('wbReloadT')||0)}catch(e){}
+  if(!t||Date.now()-t>60000){n=0;t=Date.now()}
+  if(n>=3){setNet('lost');return}
+  try{sessionStorage.setItem('wbReloadN',n+1);sessionStorage.setItem('wbReloadT',t)}catch(e){}
+  // 打个标记：新页面加载后据此静默把 NAS 连接恢复回来
+  try{sessionStorage.setItem('wbResume','1')}catch(e){}
+  setNet('warn');
+  const b=document.getElementById('connBar');
+  if(b){b.style.background='#0369a1';b.textContent=(why||'后台服务已重新启动')+'，正在自动刷新页面…'}
+  setTimeout(()=>{try{location.reload()}catch(e){}},500);
+}
+// 任何一次 ping 的成功响应都顺便核对进程指纹
+function checkTid(j){
+  if(j&&j.tid&&j.tid!==TID){reloadForRestart('后台服务已重新启动');return false}
+  return true;
+}
 async function api(path,body){
   // 后端只有 /api/state 用 GET，其余业务接口(/api/groups、/api/rules 等)均为 POST。
   // 无参数调用也必须发 POST + 空 JSON，否则会命中 do_GET 的 404 → "not found"。
@@ -1633,6 +1665,11 @@ async function api(path,body){
   }catch(e){
     netFail();
     throw new Error('后台服务未响应');
+  }
+  // 403 = 本页面的 TOKEN 已经不被这个后台认可，说明后台重启过（换了新进程）
+  if(r.status===403&&!EXITING){
+    reloadForRestart('后台服务已重新启动');
+    throw new Error('页面已过期，正在自动刷新…如未刷新请按 F5');
   }
   return await r.json();
 }
@@ -1650,8 +1687,35 @@ function hide(id){$(id).className='msg'}
     $('sudoPwd').value=c.sudo_pwd||'';
     if(s.pwd){$('pwd').value=s.pwd;$('remember').checked=true}
     if(s.connected){setConnected(true);$('baseNow').textContent=s.base||'—';await loadAll();try{await scanBase(false)}catch(e){}}
+    else if(c.host&&wantsResume()){await autoReconnect()}
   }catch(e){console.error(e)}
 })();
+// 只有「后台重启 → 自动刷新」这条路径才自动重连，正常首次打开仍由用户点「连接」
+function wantsResume(){
+  try{
+    if(sessionStorage.getItem('wbResume')!=='1')return false;
+    sessionStorage.removeItem('wbResume');return true;
+  }catch(e){return false}
+}
+async function autoReconnect(){
+  const host=($('host').value||'').trim();
+  if(!host)return;
+  show('connMsg','后台服务已恢复，正在自动恢复与 NAS 的连接…','warn');
+  try{
+    const r=await api('/api/connect',{
+      host:host,user:$('user').value,pwd:$('pwd').value,
+      sudo_pwd:$('sudoPwd').value||$('pwd').value,remember:$('remember').checked
+    });
+    if(r.ok){
+      hide('connMsg');setConnected(true);
+      renderScan(r.candidates||[],r.base||'');
+      await loadAll();return;
+    }
+    show('connMsg','后台已恢复，但自动重连失败：'+(r.error||'未知')+'。请点「连接」重试。','warn');
+  }catch(e){
+    show('connMsg','后台已恢复，但自动重连失败：'+e.message+'。请点「连接」重试。','warn');
+  }
+}
 
 function setConnected(on){
   const b=$('connBadge');
@@ -1914,6 +1978,7 @@ async function restartForGroups(){
   else show('cgMsg','重启失败：'+(r.error||r.err||'未知'),'err');
 }
 async function doExit(){
+  EXITING=true;   // 主动退出：别再报「后台服务未在运行」
   try{await api('/api/exit',{})}catch(e){}
   document.body.innerHTML='<div style="padding:40px;text-align:center;color:#6b7280">程序已退出，可以关闭此窗口。</div>';
 }
@@ -1925,18 +1990,23 @@ async function doExit(){
     await new Promise(r=>setTimeout(r,500));
   }
 })();
-// 定时 ping 只用来显示连接状态，顺带给后台补心跳
+// 定时 ping 只用来显示连接状态，顺带给后台补心跳；同时核对进程指纹，
+// 一旦发现后台换成了新进程（重启过 exe），就自动刷新页面恢复。
 let _lost=0;
-setInterval(()=>{
-  fetch('/api/ping',{cache:'no-store'}).then(r=>{
-    if(r.ok){_lost=0;netOk()}else{_lost++;netFail()}
-  }).catch(()=>{_lost++;netFail()});
-},5000);
+function pingOnce(silent){
+  if(EXITING)return Promise.resolve();
+  return fetch('/api/ping',{cache:'no-store'}).then(r=>{
+    if(!r.ok){_lost++;netFail();return}
+    return r.json().then(j=>{
+      if(!checkTid(j))return;   // 后台已换进程，reloadForRestart 已接管
+      _lost=0;netOk();
+    }).catch(()=>{_lost=0;netOk()});
+  }).catch(()=>{_lost++;if(silent!==true)netFail()});
+}
+setInterval(()=>{pingOnce(true)},5000);
 // 切回这个标签页时立刻报到（后台标签页的定时器会被浏览器节流）
 document.addEventListener('visibilitychange',()=>{
-  if(document.visibilityState==='visible'){
-    fetch('/api/ping',{cache:'no-store'}).then(()=>{_lost=0;netOk()}).catch(()=>{});
-  }
+  if(document.visibilityState==='visible'){pingOnce(true)}
 });
 // 关闭/刷新页面时告知后台。真正是否退出由后台按长连接断开判断，
 // 这里只是让「关网页→退出」更快一步；刷新时新页面会立刻重建连接，不会被误杀。
