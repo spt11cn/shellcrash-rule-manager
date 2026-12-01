@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     paramiko = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.5"
+VERSION = "2.6"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
@@ -1282,8 +1282,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+class Server(ThreadingHTTPServer):
+    """listen backlog 默认只有 5。页面打开/刷新时会同时来 beat 长连接 + ping + state + 若干业务
+    请求，瞬时超过 5 个就可能有连接被直接 RST，前端 fetch 立刻失败 → 误报「连接中断」。
+    放到 128 之后，这种偶发断连基本消失。"""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+
 def serve(port, open_browser=True):
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd = Server(("127.0.0.1", port), Handler)
     STATE["httpd"] = httpd
     STATE["port"] = port
     STATE["last_ping"] = time.time()
@@ -1603,7 +1612,8 @@ const $=id=>document.getElementById(id);
 let GROUPS=[], ALLGROUPS=[], ALLPROXIES=[];
 function svcLost(on){setNet(on?'lost':'ok')}
 // 连接状态条：warn=短暂断连（自动重连中），lost=确认进程已退出。
-// 只有连续断连超过 12 秒才升级成红条，避免一次慢请求就误报「服务已退出」。
+// 刻意做得很"迟钝"：网络抖动（切标签页、预览面板切走、电脑睡眠唤醒、后台刚重启）
+// 前 15 秒一律静默自愈，持续 30 秒才升级成红条，避免一次慢请求就弹提示吓人。
 let _netFailAt=0,_netState='ok';
 function setNet(state){
   if(state===_netState)return;
@@ -1615,17 +1625,20 @@ function setNet(state){
     b.style.cssText='position:fixed;left:0;right:0;top:0;z-index:9999;color:#fff;padding:10px 18px;font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25);transition:background .3s';
     document.body.insertBefore(b,document.body.firstChild);
   }
+  const retry='<a href="#" onclick="location.reload();return false" style="color:#fff;text-decoration:underline;margin-left:10px;cursor:pointer">立即刷新</a>';
   if(state==='warn'){
     b.style.background='#b45309';
-    b.textContent='与后台服务的连接中断，正在自动重连…';
+    b.innerHTML='与后台服务的连接中断，正在自动重连…'+retry;
   }else{
     b.style.background='#b91c1c';
-    b.textContent='后台服务未在运行。双击「ShellCrash规则管理器.exe」后本页面会自动刷新恢复，配置文件与已保存的规则不会丢失。';
+    b.innerHTML='后台服务未在运行。双击「ShellCrash规则管理器.exe」后本页面会自动刷新恢复，配置文件与已保存的规则不会丢失。'+retry;
   }
 }
 function netFail(){
   if(!_netFailAt)_netFailAt=Date.now();
-  setNet((Date.now()-_netFailAt)/1000>=12?'lost':'warn');
+  const sec=(Date.now()-_netFailAt)/1000;
+  if(sec<15)return;                    // 15 秒内静默：多数情况已经自己恢复了
+  setNet(sec>=30?'lost':'warn');
 }
 function netOk(){_netFailAt=0;setNet('ok')}
 // 后台换成了新进程（重启过 exe）：旧页面的 TOKEN 已失效，唯一的办法是整页重载，
@@ -1652,9 +1665,10 @@ function checkTid(j){
   if(j&&j.tid&&j.tid!==TID){reloadForRestart('后台服务已重新启动');return false}
   return true;
 }
-async function api(path,body){
+async function api(path,body,quiet){
   // 后端只有 /api/state 用 GET，其余业务接口(/api/groups、/api/rules 等)均为 POST。
   // 无参数调用也必须发 POST + 空 JSON，否则会命中 do_GET 的 404 → "not found"。
+  // quiet=true：失败时只抛错，不弹顶部提示条（页面初始化、自动恢复连接时用）。
   const isGet=(path==='/api/state');
   const opt={method:isGet?'GET':'POST',headers:{'X-Token':TOKEN}};
   if(!isGet){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body||{})}
@@ -1663,7 +1677,7 @@ async function api(path,body){
     r=await fetch(path,opt);
     netOk();
   }catch(e){
-    netFail();
+    if(!quiet)netFail();
     throw new Error('后台服务未响应');
   }
   // 403 = 本页面的 TOKEN 已经不被这个后台认可，说明后台重启过（换了新进程）
@@ -1680,7 +1694,7 @@ function hide(id){$(id).className='msg'}
   try{
     // 页面一加载就报到：刷新时上一次 pagehide 发的 bye 会被这里撤销
     await fetch('/api/ping').catch(()=>{});
-    const s=await api('/api/state');
+    const s=await api('/api/state',null,true);
     const c=s.cfg||{};
     $('host').value=c.host||'192.168.1.100';
     $('user').value=c.user||'';
@@ -1705,7 +1719,7 @@ async function autoReconnect(){
     const r=await api('/api/connect',{
       host:host,user:$('user').value,pwd:$('pwd').value,
       sudo_pwd:$('sudoPwd').value||$('pwd').value,remember:$('remember').checked
-    });
+    },true);
     if(r.ok){
       hide('connMsg');setConnected(true);
       renderScan(r.candidates||[],r.base||'');
