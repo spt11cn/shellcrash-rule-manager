@@ -335,8 +335,16 @@ def run_cmd(client, cmd, timeout=40):
 
 DEFAULT_BASES = ["/etc/ShellCrash", "/usr/share/ShellCrash", "/usr/local/ShellCrash",
                  "/opt/ShellCrash", "/root/ShellCrash", "/data/ShellCrash",
-                 "/mnt/ShellCrash", "/jffs/ShellCrash"]
+                 "/userdisk/ShellCrash", "/mnt/ShellCrash", "/jffs/ShellCrash"]
 SAFE_BASE = re.compile(r"^/[A-Za-z0-9._/+@-]+$")
+
+# 内存盘：重启即清空，ShellCrash 配置放这里会丢，除非设备上只有它。
+TMPFS_ROOTS = ("/tmp", "/var/tmp", "/run", "/dev/shm")
+
+
+def _is_tmpfs(path):
+    p = (path or "").rstrip("/")
+    return any(p == t or p.startswith(t + "/") for t in TMPFS_ROOTS)
 
 
 def _stamp():
@@ -350,11 +358,11 @@ p=$(pidof CrashCore 2>/dev/null | cut -d" " -f1)
 [ -z "$p" ] && p=$(pgrep -f CrashCore 2>/dev/null | head -n1)
 if [ -n "$p" ]; then readlink /proc/$p/exe 2>/dev/null; fi
 echo "==def=="
-for d in /etc/ShellCrash /usr/share/ShellCrash /usr/local/ShellCrash /opt/ShellCrash /root/ShellCrash /data/ShellCrash /mnt/ShellCrash /jffs/ShellCrash; do
+for d in /etc/ShellCrash /usr/share/ShellCrash /usr/local/ShellCrash /opt/ShellCrash /root/ShellCrash /data/ShellCrash /userdisk/ShellCrash /overlay/ShellCrash /mnt/ShellCrash /mnt/data/ShellCrash /jffs/ShellCrash /tmp/ShellCrash; do
   [ -d "$d" ] && echo "$d"
 done
 echo "==find=="
-find /etc /usr /opt /root /data /mnt /jffs /volume1 /volume2 -maxdepth 4 -type d -name "ShellCrash" 2>/dev/null | head -n 30
+find /etc /usr /opt /root /data /userdisk /overlay /mnt /jffs /extdisks /volume1 /volume2 -maxdepth 4 -type d -iname "shellcrash" 2>/dev/null | head -n 30
 echo "==end=="
 """
 
@@ -686,17 +694,25 @@ def scan_bases(R, prefer=""):
             i = dmap.get(c) or {"rules": False, "cfg": False, "version": "-"}
             details.append({"path": c, "valid": bool(i["rules"] or i["cfg"]),
                             "version": i["version"], "has_rules": i["rules"],
-                            "has_cfg": i["cfg"]})
-    details.sort(key=lambda x: (not x["valid"],))
+                            "has_cfg": i["cfg"], "tmp": _is_tmpfs(c)})
+    # 有配置的在前；同样有效时，持久目录优先于 /tmp 内存盘
+    details.sort(key=lambda x: (not x["valid"], x["tmp"]))
     return details
 
 
 def pick_base(details, prefer=""):
     pref = (prefer or "").strip().rstrip("/")
+    keep = next((d["path"] for d in details if d["valid"] and not d["tmp"]), None)
     if pref:
         for d in details:
             if d["path"] == pref and d["valid"]:
+                # 上次记下的是 /tmp（内存盘）：只要现在有持久目录可用就换过去，
+                # 否则设备一重启配置就没了，用户还会以为「检测不到」。
+                if d["tmp"] and keep:
+                    return keep
                 return d["path"]
+    if keep:
+        return keep
     for d in details:
         if d["valid"]:
             return d["path"]
@@ -1251,6 +1267,9 @@ class Handler(BaseHTTPRequestHandler):
                     SESS["connected"] = True
                 applog("连接成功 %s@%s 用时 %.1fs 目录 %s"
                        % (user, host, time.time() - t0, pick))
+                applog("  候选目录：" + ("；".join(
+                    "%s%s%s" % (d["path"], "(内存盘)" if d["tmp"] else "",
+                                "" if d["valid"] else "(无配置)") for d in details[:8]) or "无"))
                 return self._send(200, {"ok": True, "info": info, "groups": groups,
                                         "rules": rules, "base": pick,
                                         "candidates": details})
@@ -1416,14 +1435,36 @@ def _res_path(name):
     return p if os.path.exists(p) else None
 
 
+def _close_splash():
+    """关掉 PyInstaller 启动画面：单文件解压期间先给个反馈，别让人以为没反应。"""
+    try:
+        import pyi_splash
+        pyi_splash.close()
+    except Exception:
+        pass
+
+
 def open_window(url):
     """用系统 WebView2 开独立窗口。页面仍是本机 HTTP 服务，前端代码一行不用改。"""
-    webview.create_window(
+    w = webview.create_window(
         APP_NAME, url,
         width=1200, height=880,
         min_size=(940, 660),
         background_color="#f5f7fa",
     )
+    done = {"v": False}
+
+    def _hide_splash():
+        if done["v"]:
+            return
+        done["v"] = True
+        _close_splash()
+
+    try:
+        w.events.shown += _hide_splash
+    except Exception:
+        pass
+    threading.Timer(3.0, _hide_splash).start()   # 兜底：3 秒后无论窗口是否就绪都收掉
     # 传了就用 app.ico；没传时 pywebview 会从 exe 资源里提取，同样有图标。
     webview.start(debug=False, icon=_res_path("app.ico"))
 
@@ -1609,7 +1650,7 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
 </header>
 
 <div class="card" id="connCard">
-  <h2><span class="n">1</span>连接设备（飞牛 NAS / OpenWrt）</h2>
+  <h2><span class="n">1</span>连接设备（飞牛 NAS / OpenWrt / 小米路由）</h2>
   <div class="row">
     <label>IP</label><input type="text" id="host" placeholder="192.168.1.100">
     <label>用户名</label><input type="text" id="user" placeholder="如 root">
@@ -1630,7 +1671,7 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
       <button class="ghost sm" style="margin-left:auto" onclick="scanBase(true)">重新扫描</button>
     </h2>
     <div class="muted" style="margin-bottom:10px">
-      自动识别设备上 ShellCrash 的安装位置（常见为 <code>/etc/ShellCrash</code>）。识别不准可手动切换。
+      自动识别设备上 ShellCrash 的安装位置（常见为 <code>/etc/ShellCrash</code>，小米路由 / 无线路由多在 <code>/data/ShellCrash</code>）。识别不准可手动切换。
     </div>
     <div class="row">
       <span class="muted">当前使用</span>
@@ -1964,6 +2005,7 @@ function renderScan(list,cur){
   $('basePick').innerHTML=(list||[]).map(c=>
     '<option value="'+esc(c.path)+'"'+(c.path===cur?' selected':'')+'>'+
     esc(c.path)+(c.version&&c.version!=='-'?'  ·  v'+esc(c.version):'')+
+    (c.tmp?'  ·  内存盘（重启后失效）':'')+
     (c.valid?'':'  （未检测到配置）')+'</option>'
   ).join('')||'<option value="">未找到候选目录</option>';
 }
