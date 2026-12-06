@@ -35,8 +35,13 @@ try:
 except Exception:  # pragma: no cover
     paramiko = None
 
+try:  # 独立窗口（系统自带 WebView2 内核）；缺失时自动回退浏览器
+    import webview
+except Exception:  # pragma: no cover
+    webview = None
+
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.8"
+VERSION = "2.9"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
@@ -49,7 +54,7 @@ BEAT_LOCK = threading.Lock()
 # beats 里挂着的是「页面当前打开着的长连接」。连接不断 = 页面一定还在（标签页被冻结也不影响，
 # 浏览器冻结的只是 JS 定时器，TCP 连接照旧），因此不会再把还开着的页面误判成已关闭。
 STATE = {"last_ping": time.time(), "httpd": None, "port": 0, "page_closed": None,
-         "beats": {}, "beat_seen": False, "inflight": 0, "exiting": False}
+         "beats": {}, "beat_seen": False, "inflight": 0, "exiting": False, "gui": False}
 
 EXIT_GRACE = 10     # 收到 bye 且长连接已断，再等这么久（留给刷新/重开）才退出
 BEAT_SILENCE = 15   # 没收到 bye（标签页被直接杀掉/浏览器崩掉）但连接已断，等这么久再退出
@@ -249,9 +254,51 @@ def cfg_drop(*keys):
 # ============================================================
 # SSH 与远程操作（远端只跑 shell，不需要 python3 / base64 / sudo）
 # ============================================================
+def friendly_error(e):
+    """把底层异常翻译成用户能看懂、能动手解决的一句话。
+
+    注意：这个函数必须在 /api/connect 的 except 分支里可用。此前漏了定义，
+    NameError 会顶掉真正的 SSH 错误，响应发不出去，页面只能显示
+    「后台服务未响应」，把算法不兼容伪装成了网络问题。
+    """
+    s = str(e) or type(e).__name__
+    low = s.lower()
+    if "no acceptable host key" in low or "incompatible ssh peer" in low:
+        return ("路由器只提供 ssh-rsa（老式 dropbear），当前内置 SSH 库不支持该算法；"
+                "请换用 paramiko 3.5.x 打包的版本")
+    if "authentication" in type(e).__name__.lower() or "auth fail" in low:
+        return "SSH 认证失败：用户名或密码不对"
+    if "timed out" in low:
+        return "连接超时：IP 不通，或 22 端口没开"
+    if "refused" in low:
+        return "连接被拒绝：对方没有 SSH 服务（设备未开启 SSH）"
+    if "unable to connect" in low or "no route" in low:
+        return "网络不可达：检查设备 IP 与电脑是否在同一网段"
+    return s
+
+
+def _ensure_ssh_rsa():
+    """老式 dropbear（小米官方固件、部分老 OpenWrt）主机密钥只有 ssh-rsa。
+
+    paramiko 从 4.0 起移除了基于 SHA-1 的 ssh-rsa，5.x 连 _key_info 里都没有，
+    表现是握手瞬间失败：Incompatible ssh peer (no acceptable host key)。
+    这里明确报错（而不是伪装成网络问题），并把算法尽量排到最前面。
+    """
+    if paramiko is None:
+        return
+    if "ssh-rsa" not in getattr(paramiko.Transport, "_key_info", {}):
+        raise RuntimeError(
+            "内置 paramiko 已移除 ssh-rsa（SHA-1）主机密钥，无法连接只支持 ssh-rsa 的"
+            "老式 dropbear。请使用 paramiko==3.5.1 重新打包。")
+    keys = tuple(getattr(paramiko.Transport, "_preferred_keys", ()))
+    if "ssh-rsa" not in keys:
+        paramiko.Transport._preferred_keys = ("ssh-rsa",) + keys
+
+
 def ssh_connect(host, user, pwd):
     if paramiko is None:
         raise RuntimeError("缺少 paramiko 模块")
+    _ensure_ssh_rsa()
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     if pwd:
@@ -1089,7 +1136,10 @@ class Handler(BaseHTTPRequestHandler):
             html = (PAGE.replace("__APP_NAME__", APP_NAME)
                         .replace("__VERSION__", VERSION)
                         .replace("__TOKEN__", TOKEN)
-                        .replace("__TID__", TID))
+                        .replace("__TID__", TID)
+                        .replace("__CLOSE_HINT__",
+                                 "关闭窗口即自动退出程序" if STATE.get("gui")
+                                 else "关闭本网页即自动退出程序"))
             return self._send(200, html, "text/html; charset=utf-8")
         if self.path.startswith("/api/ping"):
             touch_page()  # 有新心跳=页面仍在，撤销待执行的关闭
@@ -1321,18 +1371,95 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128
 
 
-def serve(port, open_browser=True):
+def _focus_existing(title):
+    """重复双击时把已经在跑的窗口提到前台，而不是再开一个。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        u = ctypes.windll.user32
+        hits = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(h, _):
+            if not u.IsWindowVisible(h):
+                return True
+            n = u.GetWindowTextLengthW(h)
+            if n <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(h, buf, n + 1)
+            if buf.value == title:
+                hits.append(h)
+                return False
+            return True
+
+        u.EnumWindows(cb, 0)
+        if not hits:
+            return False
+        h = hits[0]
+        if u.IsIconic(h):
+            u.ShowWindow(h, 9)   # SW_RESTORE
+        u.ShowWindow(h, 5)       # SW_SHOW
+        u.BringWindowToTop(h)
+        u.SetForegroundWindow(h)
+        return True
+    except Exception:
+        return False
+
+
+def _res_path(name):
+    """打包后资源在 PyInstaller 的临时解压目录里，源码运行时就在脚本旁边。"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    p = os.path.join(base, name)
+    return p if os.path.exists(p) else None
+
+
+def open_window(url):
+    """用系统 WebView2 开独立窗口。页面仍是本机 HTTP 服务，前端代码一行不用改。"""
+    webview.create_window(
+        APP_NAME, url,
+        width=1200, height=880,
+        min_size=(940, 660),
+        background_color="#f5f7fa",
+    )
+    # 传了就用 app.ico；没传时 pywebview 会从 exe 资源里提取，同样有图标。
+    webview.start(debug=False, icon=_res_path("app.ico"))
+
+
+def serve(port, gui=True):
     httpd = Server(("127.0.0.1", port), Handler)
     STATE["httpd"] = httpd
     STATE["port"] = port
     STATE["last_ping"] = time.time()
     STATE["page_closed"] = None
+    STATE["gui"] = bool(gui and webview is not None)
     url = "http://127.0.0.1:%d/" % port
-    if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
-    threading.Thread(target=watchdog, daemon=True).start()
-    print("%s v%s 已启动：%s" % (APP_NAME, VERSION, url))
     applog("启动 v%s 端口 %d tid=%s" % (VERSION, port, TID))
+    threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+
+    if gui and webview is not None:
+        applog("窗口模式：WebView2")
+        try:
+            open_window(url)          # 阻塞到窗口关闭
+        except Exception as e:
+            applog("窗口启动失败，回退浏览器：%s" % e)
+            webbrowser.open(url)
+            threading.Thread(target=watchdog, daemon=True).start()
+            httpd.serve_forever()
+            return
+        applog("退出：窗口已关闭")
+        try:
+            httpd.shutdown()
+        except Exception:
+            pass
+        os._exit(0)
+
+    print("%s v%s 已启动：%s" % (APP_NAME, VERSION, url))
+    if gui:
+        webbrowser.open(url)
+    threading.Thread(target=watchdog, daemon=True).start()
     httpd.serve_forever()
 
 
@@ -1357,7 +1484,7 @@ def cli():
     ap.add_argument("--port", type=int, default=PORT_BASE)
     ap.add_argument("--no-open", action="store_true")
     a = ap.parse_args()
-    return serve(a.port, open_browser=not a.no_open)
+    return serve(a.port, gui=not a.no_open)
 
 
 def main():
@@ -1366,6 +1493,11 @@ def main():
     port = PORT_BASE
     old, ours = find_running(port)
     if old and ours:
+        # 程序已经在跑：把已有窗口提到前台（刚启动时窗口可能还没出来，重试 2 秒）
+        for _ in range(10):
+            if _focus_existing(APP_NAME):
+                return
+            time.sleep(0.2)
         webbrowser.open("http://127.0.0.1:%d/" % old)
         return
     if old and not ours:
@@ -1633,7 +1765,7 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
 </div>
 
 <div class="muted" style="text-align:center;margin-top:20px">
-  关闭本网页即自动退出程序，无需手动结束进程 · 远端只执行 shell 命令，不需要安装 python3
+  __CLOSE_HINT__，无需手动结束进程 · 远端只执行 shell 命令，不需要安装 python3
 </div>
 </div>
 
