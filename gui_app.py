@@ -47,6 +47,7 @@ TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
 # 旧页面发现自己的 TID 与后台不一致 = 后台已经换了一个新进程 → 自动刷新拿新页面。
 TID = hashlib.sha256(TOKEN.encode()).hexdigest()[:12]
+T_START = time.time()          # 进程内 Python 代码开始执行的时刻，用于量启动耗时
 
 SESS = {"client": None, "cfg": {}, "connected": False}
 SESS_LOCK = threading.RLock()
@@ -1510,32 +1511,115 @@ def _close_splash():
         pass
 
 
+# 启动画面进度条：Tcl/Tk 画布只认一行文字，用等宽方块字符拼出条形。
+# 20 格 + 定宽百分比 = 每帧字符数一致，宽度不跳，文字就不会左右抖。
+SPLASH_CELLS = 20
+_SPLASH_DONE = {"text": None, "pct": 84}  # Tcl 阶段最高约 83%，这边从它接上，只增不减
+
+
+def _splash_bar(pct):
+    p = max(0, min(100, int(pct)))
+    filled = int(round(p * SPLASH_CELLS / 100.0))
+    return "█" * filled + "░" * (SPLASH_CELLS - filled) + " %3d%%" % p
+
+
+def _splash(pct=None, text=None):
+    """更新启动画面上的进度条。非打包环境、没开 splash 时都是空操作。"""
+    if text is None:
+        p = max(0, min(100, int(pct or 0)))
+        if p < _SPLASH_DONE.get("pct", 0):      # 只前进不后退，避免多线程互相覆盖
+            return
+        _SPLASH_DONE["pct"] = p
+        msg = _splash_bar(p)
+    else:
+        msg = text
+    if msg == _SPLASH_DONE["text"]:
+        return
+    _SPLASH_DONE["text"] = msg
+    try:
+        import pyi_splash
+        pyi_splash.update_text(msg)
+        if not _SPLASH_DONE.get("ok"):
+            _SPLASH_DONE["ok"] = True
+            applog("启动画面进度条已接管")
+    except Exception as e:
+        if not _SPLASH_DONE.get("err"):
+            _SPLASH_DONE["err"] = True
+            applog("启动画面更新失败：%s: %s" % (type(e).__name__, e))
+
+
+def _splash_out():
+    """收尾：把进度打到 100% 再关，避免到一半突然消失。"""
+    _splash(100)
+    _SPLASH_DONE["closed"] = True
+    _close_splash()
+
+
+def _splash_creep(start=70, end=95, step=3, interval=0.18):
+    """窗口初始化期间让进度缓慢爬升，封顶 end，不假装已经完成。"""
+    def run():
+        p = start
+        while p < end and not _SPLASH_DONE.get("closed"):
+            p = min(end, p + step)
+            _splash(p)
+            time.sleep(interval)
+    t = threading.Thread(target=run, name="splash-creep", daemon=True)
+    t.start()
+    return t
+
+
 def open_window(url):
     """用系统 WebView2 开独立窗口。页面仍是本机 HTTP 服务，前端代码一行不用改。"""
+    _splash(90)
     w = webview.create_window(
         APP_NAME, url,
         width=1200, height=880,
         min_size=(940, 660),
         background_color="#f5f7fa",
     )
+    _splash(92)
     done = {"v": False}
 
-    def _hide_splash():
+    def _finish():
         if done["v"]:
             return
         done["v"] = True
+        with BEAT_LOCK:
+            n = len(STATE["beats"])
+        applog("关闭启动画面：页面连接数 %d，%.1fs" % (n, time.time() - T_START))
+        _splash(100)
+        _SPLASH_DONE["closed"] = True
+        time.sleep(0.15)          # 让 100% 露一下再收，别闪
         _close_splash()
 
+    def _on_shown():
+        # 窗口出来了，但页面还在加载：停在这一步，等前端连上后台再收 splash。
+        _splash(98)
+
+    def _wait_page():
+        t0 = time.time()
+        while time.time() - t0 < 6 and not done["v"]:
+            with BEAT_LOCK:
+                n = len(STATE["beats"])
+            if n:                 # 前端的长连接已建立 = 页面确实加载完成
+                _finish()
+                return
+            time.sleep(0.1)
+        _finish()
+
     try:
-        w.events.shown += _hide_splash
+        w.events.shown += _on_shown
     except Exception:
         pass
-    threading.Timer(3.0, _hide_splash).start()   # 兜底：3 秒后无论窗口是否就绪都收掉
+    threading.Thread(target=_wait_page, name="splash-wait", daemon=True).start()
+    threading.Timer(8.0, _finish).start()   # 兜底：8 秒后无论页面是否就绪都收掉
+    _splash_creep(93, 97)
     # 传了就用 app.ico；没传时 pywebview 会从 exe 资源里提取，同样有图标。
     webview.start(debug=False, icon=_res_path("app.ico"))
 
 
 def serve(port, gui=True):
+    _splash(86)
     httpd = Server(("127.0.0.1", port), Handler)
     STATE["httpd"] = httpd
     STATE["port"] = port
@@ -1545,6 +1629,7 @@ def serve(port, gui=True):
     url = "http://127.0.0.1:%d/" % port
     applog("启动 v%s 端口 %d tid=%s" % (VERSION, port, TID))
     threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+    _splash(88)
 
     if gui and webview is not None:
         applog("窗口模式：WebView2")
@@ -1552,6 +1637,7 @@ def serve(port, gui=True):
             open_window(url)          # 阻塞到窗口关闭
         except Exception as e:
             applog("窗口启动失败，回退浏览器：%s" % e)
+            _splash_out()
             webbrowser.open(url)
             threading.Thread(target=watchdog, daemon=True).start()
             httpd.serve_forever()
@@ -1564,6 +1650,7 @@ def serve(port, gui=True):
         os._exit(0)
 
     print("%s v%s 已启动：%s" % (APP_NAME, VERSION, url))
+    _splash_out()
     if gui:
         webbrowser.open(url)
     threading.Thread(target=watchdog, daemon=True).start()
@@ -1596,6 +1683,7 @@ def cli():
 
 def main():
     if len(sys.argv) > 1:
+        _splash_out()
         return cli()
     port = PORT_BASE
     old, ours = find_running(port)
@@ -1603,11 +1691,14 @@ def main():
         # 程序已经在跑：把已有窗口提到前台（刚启动时窗口可能还没出来，重试 2 秒）
         for _ in range(10):
             if _focus_existing(APP_NAME):
+                _splash_out()
                 return
             time.sleep(0.2)
+        _splash_out()
         webbrowser.open("http://127.0.0.1:%d/" % old)
         return
     if old and not ours:
+        _splash_out()
         try:
             import ctypes
             ctypes.windll.user32.MessageBoxW(
@@ -1616,11 +1707,13 @@ def main():
         except Exception:
             pass
         return
+    _splash(85)
     for i in range(20):
         try:
             return serve(port + i)
         except OSError:
             continue
+    _splash_out()
     try:
         import ctypes
         ctypes.windll.user32.MessageBoxW(0, "端口均被占用，无法启动。", APP_NAME, 0x10)

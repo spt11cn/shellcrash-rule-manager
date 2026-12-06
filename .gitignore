@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.spec
+!ShellCrashRuleManager.spec
 build/
 dist/*.old
 *.old
