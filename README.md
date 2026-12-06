@@ -29,7 +29,7 @@
 ## 下载
 
 - 本仓库 [`dist/ShellCrashRuleManager.exe`](dist/ShellCrashRuleManager.exe)
-- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.8**）
+- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.9**）
 
 校验（可选）：
 
@@ -37,16 +37,18 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.8 的 SHA256：`0c244147b7116a7f4530c2a6cd7c8404fa3e6ddabe8c4f74e5e9ea8384203825`
+v2.9 的 SHA256：`a3f516f38d168bd742a93d9f062c2c956a02a71ee4c19ad54cbca68921915308`
 
 ## 使用
 
-1. 双击 `ShellCrashRuleManager.exe`，浏览器自动打开 `http://127.0.0.1:8801/`
+1. 双击 `ShellCrashRuleManager.exe`，弹出**独立窗口**（基于系统自带 WebView2，不再打开浏览器）
 2. 填设备 IP、用户名、密码 → **连接**（OpenWrt / iStoreOS 免密设备密码留空即可）
 3. 自动扫描安装目录 → 核对路径是否识别正确（错了可手动切换）
 4. 管理策略组 / 规则，改完点「重启内核使…生效」
-5. **关闭网页即自动退出程序**，不用手动结束进程（刷新网页不会误关；标签页被冻结、切到后台也不会误退出）
-6. **重新双击 exe 后旧页面会自动刷新并自动重连 NAS**，不用手动 F5 或重新点「连接」
+5. **关闭窗口即自动退出程序**，不用手动结束进程，也不残留后台进程
+6. **重复双击 exe 只会把已有窗口提到前台**，不会开第二个实例
+
+> 窗口模式依赖系统 WebView2 Runtime，Win10 21H2 之后与 Win11 一般自带；缺失时程序会自动回退成浏览器模式，不影响使用。
 
 详细说明见 [`使用说明.md`](使用说明.md)。
 
