@@ -37,7 +37,7 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.9 的 SHA256：`92d9095a317f184216dff77c31db971f49a7eb5d4ec3d8f6736bb69fe950c86d`
+v2.9 的 SHA256：`4ba3c054bc4f1adda0f95369dfa1caf73b478066a3e4c86e3d440bf83758dfec`
 
 ## 使用
 
