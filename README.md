@@ -13,6 +13,7 @@
 - **内核当前状态**：运行状态、版本、运行时长、内存 / CPU、代理模式、活跃连接、累计流量、TUN、监听端口、转发与 DNS 模式
 - **自定义策略组**：新建 / 删除 select / url-test / fallback / load-balance 策略组，成员可从全部节点下拉选择
 - **自定义规则**：添加 / 按行号删除 / 直接编辑整个 `yamls/rules.yaml`，按 `# ===== 分组 =====` 分类显示
+- **规则类型不限**：`DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `GEOIP` / `RULE-SET` 都能直接写，`no-resolve` 之类的参数原样保留
 - **自动备份 + 写入校验**：每次改动前生成带时间戳的 `.bak`，写入后核对字节数
 - **一键重启内核**：改完点一下即可生效
 
@@ -22,6 +23,7 @@
 |---|---|
 | 飞牛 fnOS（Debian 系，openssh + sudo） | ✅ 支持 |
 | iStoreOS / OpenWrt（dropbear，root 免密） | ✅ 已实测（iStoreOS 24.10.2） |
+| 小米路由器（官方固件，dropbear，只提供 ssh-rsa 主机密钥） | ✅ 已实测（3.5.1 版 paramiko 已适配） |
 
 **远端不需要 python3、不需要 base64、不需要 curl。** 程序只通过 SSH 执行 `cat` / `printf` / `sed` / `awk` / `sh start.sh`，
 外置控制器（默认 `127.0.0.1:9999`）走 SSH `direct-tcpip` 隧道直连，JSON 解析全在 Windows 本地完成。
@@ -52,6 +54,21 @@ v2.9 的 SHA256：`4ba3c054bc4f1adda0f95369dfa1caf73b478066a3e4c86e3d440bf83758d
 
 详细说明见 [`使用说明.md`](使用说明.md)。
 
+## 常见问题：域名规则写了，游戏 / 自建服务还是走直连
+
+`DOMAIN-SUFFIX` 这类规则**只匹配域名**。很多客户端（游戏尤其）是先从接口拿到 `1.2.3.4:31000` 这种**裸 IP:端口**再直连，
+这种连接不会命中任何域名规则，最后落到 `MATCH`（漏网之鱼 → 本地直连），代理等于没生效。
+
+给裸 IP 的服务加一条 IP 规则即可（加在 `rules.yaml` 最上面，优先级最高）：
+
+```yaml
+- IP-CIDR,148.66.3.117/32,传奇4,no-resolve
+- IP-CIDR,172.233.1.168/32,传奇4,no-resolve
+```
+
+> `no-resolve` 表示纯 IP 流量不做反查，避免额外 DNS 请求；`/32` 是单个 IP，网段就写 `10.0.0.0/8`。
+> 加完记得**重启内核**，再用内核的「活跃连接」或延迟对比确认真的走上了对应策略组。
+
 ## 目录结构
 
 ```
@@ -71,6 +88,8 @@ python build.py
 ## 注意
 
 - 策略组与规则的改动都要**重启内核**才生效；改前会自动备份到同目录 `*.bak.时间戳`。
+- **策略组名不要带 `#`，也不要以空格开头结尾。** YAML 里 `#` 前有空格就会被当成注释，留着没空格又会让规则里的组名和实际组名对不上；
+  改名或删组后不会自动改引用它的规则，内核下次启动会报 `proxy [xxx] not found` 并退回基础配置启动（详情在 `/tmp/ShellCrash/error.yaml`）。
 - 程序只监听 `127.0.0.1`；勾选「记住密码」时用 Windows DPAPI 加密存到 `%APPDATA%\ShellCrashRuleManager\config.json`，换电脑或换 Windows 账号都解不开。
 
 ## License
