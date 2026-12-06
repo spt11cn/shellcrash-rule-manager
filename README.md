@@ -14,6 +14,7 @@
 - **自定义策略组**：新建 / 删除 select / url-test / fallback / load-balance 策略组，成员可从全部节点下拉选择
 - **自定义规则**：添加 / 按行号删除 / 直接编辑整个 `yamls/rules.yaml`，按 `# ===== 分组 =====` 分类显示
 - **规则类型不限**：`DOMAIN-SUFFIX` / `DOMAIN-KEYWORD` / `IP-CIDR` / `GEOIP` / `RULE-SET` 都能直接写，`no-resolve` 之类的参数原样保留
+- **三道防错校验**：① 加规则时校验目标策略组/节点是否真实存在（还会提示名字最接近的那个），并拦掉 `#`、逗号这类会让内核判废配置的字符；② 规则列表里目标不存在的条目标红并写明原因；③ 删除或改名策略组前，先列出还在引用它的规则，确认后才动手
 - **自动备份 + 写入校验**：每次改动前生成带时间戳的 `.bak`，写入后核对字节数
 - **一键重启内核**：改完点一下即可生效
 
@@ -31,7 +32,7 @@
 ## 下载
 
 - 本仓库 [`dist/ShellCrashRuleManager.exe`](dist/ShellCrashRuleManager.exe)
-- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.9**）
+- 或到 [Releases](https://github.com/spt11cn/shellcrash-rule-manager/releases) 取最新版（当前 **v2.10**）
 
 校验（可选）：
 
@@ -39,7 +40,7 @@
 certutil -hashfile ShellCrashRuleManager.exe SHA256
 ```
 
-v2.9 的 SHA256：`4ba3c054bc4f1adda0f95369dfa1caf73b478066a3e4c86e3d440bf83758dfec`
+v2.10 的 SHA256：`1632fd009d4e815d8445ae52b41f260fae26c8c41646b5d6596a0d13a013a8ce`
 
 ## 使用
 
