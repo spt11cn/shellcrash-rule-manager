@@ -361,22 +361,31 @@ echo "==def=="
 for d in /etc/ShellCrash /usr/share/ShellCrash /usr/local/ShellCrash /opt/ShellCrash /root/ShellCrash /data/ShellCrash /userdisk/ShellCrash /overlay/ShellCrash /mnt/ShellCrash /mnt/data/ShellCrash /jffs/ShellCrash /tmp/ShellCrash; do
   [ -d "$d" ] && echo "$d"
 done
+echo "==mark=="
+find /etc /usr /opt /root /data /userdisk /overlay /mnt /jffs /extdisks /volume1 /volume2 -maxdepth 5 -type f \( -name "ShellCrash.cfg" -o -name "CrashCore" -o -name "rules.yaml" -o -name "ShellCrash.tar.gz" \) 2>/dev/null | head -n 80
 echo "==find=="
 find /etc /usr /opt /root /data /userdisk /overlay /mnt /jffs /extdisks /volume1 /volume2 -maxdepth 4 -type d -iname "shellcrash" 2>/dev/null | head -n 30
 echo "==end=="
 """
 
-# 给候选目录补齐详情（是否含 rules.yaml / ShellCrash.cfg / 版本号）
+# 给候选目录补齐详情（rules.yaml / ShellCrash.cfg / 安装痕迹 / 版本号 / inode）
 DETAIL_SH = r"""
 for d in %s; do
   [ -d "$d" ] || continue
-  r=0; c=0; v=-
+  r=0; c=0; k=0; v=-
   [ -f "$d/yamls/rules.yaml" ] && r=1
+  # 内核可能被解压到 /tmp 运行，所以 bin/CrashCore 不一定在；用安装痕迹兜底
+  if [ -f "$d/bin/CrashCore" ] || [ -f "$d/CrashCore.tar.gz" ] || { [ -f "$d/menu.sh" ] && [ -f "$d/init.sh" ]; }; then
+    k=1
+  fi
   if [ -f "$d/configs/ShellCrash.cfg" ]; then
     c=1
     v=$(sed -n "s/^version=//p" "$d/configs/ShellCrash.cfg" 2>/dev/null | head -n1)
+    [ -z "$v" ] && v=$(sed -n "s/^versionsh_l=//p" "$d/configs/ShellCrash.cfg" 2>/dev/null | head -n1)
+    [ -z "$v" ] && v=$(head -n1 "$d/version" 2>/dev/null)
+    v=$(echo "$v" | tr -d " \t")
   fi
-  echo "$d|$r|$c|${v:--}"
+  echo "$d|$r|$c|${v:--}|$k|$(ls -di "$d" 2>/dev/null | awk "{print \$1}")"
 done
 """
 
@@ -645,12 +654,34 @@ class Remote:
 # ============================================================
 # 扫描与目录选择
 # ============================================================
+# 安装目录名可以随便改（很多人装成 /userdisk/clash、/data/sc 之类），
+# 所以不能靠目录名找，只能靠目录里的特征文件反推。
+MARKER_DIRS = {"configs": 1, "yamls": 1, "bin": 1, "core": 1, "tools": 1, "libs": 1}
+
+
+def _dir_from_marker(path):
+    """由特征文件路径反推安装目录。
+
+    /userdisk/clash/configs/ShellCrash.cfg -> /userdisk/clash
+    /userdisk/clash/bin/CrashCore         -> /userdisk/clash
+    /userdisk/clash/yamls/rules.yaml      -> /userdisk/clash
+    """
+    p = (path or "").strip()
+    if not p.startswith("/"):
+        return ""
+    parent = p.rsplit("/", 1)[0] or "/"
+    name = parent.rsplit("/", 1)[-1]
+    if MARKER_DIRS.get(name):
+        parent = parent.rsplit("/", 1)[0] or "/"
+    return parent if SAFE_BASE.match(parent) else ""
+
+
 def scan_bases(R, prefer=""):
     try:
         out, _, _ = R.root(SCAN_SH, 70)
     except Exception:
         out = ""
-    sec, exe, defs, found = None, [], [], []
+    sec, exe, defs, found, mark = None, [], [], [], []
     for ln in out.splitlines():
         t = ln.strip()
         if not t:
@@ -667,11 +698,16 @@ def scan_bases(R, prefer=""):
                 exe.append(d.rsplit("/", 1)[0])
         elif sec == "def":
             defs.append(t)
+        elif sec == "mark":
+            d = _dir_from_marker(t)
+            if d:
+                mark.append(d)
         elif sec == "find":
             found.append(t)
 
     ordered, seen = [], set()
-    for c in (exe + defs + found + ([prefer] if prefer else [])):
+    # exe（正在跑的内核所在目录）最可信，其次是特征文件反推的目录
+    for c in (exe + mark + defs + found + ([prefer] if prefer else [])):
         c = (c or "").strip().rstrip("/")
         if not c or c in seen or not SAFE_BASE.match(c):
             continue
@@ -689,15 +725,29 @@ def scan_bases(R, prefer=""):
         for ln in dout.splitlines():
             p = ln.strip().split("|")
             if len(p) >= 4:
-                dmap[p[0]] = {"rules": p[1] == "1", "cfg": p[2] == "1", "version": p[3] or "-"}
+                dmap[p[0]] = {"rules": p[1] == "1", "cfg": p[2] == "1",
+                              "version": p[3] or "-",
+                              "core": len(p) >= 5 and p[4] == "1",
+                              "ino": p[5] if len(p) >= 6 else ""}
         for c in ordered:
-            i = dmap.get(c) or {"rules": False, "cfg": False, "version": "-"}
-            details.append({"path": c, "valid": bool(i["rules"] or i["cfg"]),
+            i = dmap.get(c) or {"rules": False, "cfg": False, "version": "-",
+                                "core": False, "ino": ""}
+            details.append({"path": c, "valid": bool(i["rules"] or i["cfg"] or i["core"]),
                             "version": i["version"], "has_rules": i["rules"],
-                            "has_cfg": i["cfg"], "tmp": _is_tmpfs(c)})
-    # 有配置的在前；同样有效时，持久目录优先于 /tmp 内存盘
-    details.sort(key=lambda x: (not x["valid"], x["tmp"]))
-    return details
+                            "has_cfg": i["cfg"], "has_core": i["core"], "tmp": _is_tmpfs(c),
+                            "_ino": i["ino"]})
+    # 有配置的在前；同样有效时持久目录优先，其次路径更短（/userdisk/x 优于 /data/userdisk/x）
+    details.sort(key=lambda x: (not x["valid"], x["tmp"], x["path"].count("/")))
+    # /userdisk 与 /data/userdisk 常是同一份存储的绑定挂载：同一 inode 只留排前面的那个
+    out, inodes = [], set()
+    for d in details:
+        ino = d.pop("_ino", "")
+        if ino and ino in inodes:
+            continue
+        if ino:
+            inodes.add(ino)
+        out.append(d)
+    return out
 
 
 def pick_base(details, prefer=""):
@@ -1265,11 +1315,13 @@ class Handler(BaseHTTPRequestHandler):
                 rules = agent_call("rules", timeout=30)
                 with SESS_LOCK:
                     SESS["connected"] = True
-                applog("连接成功 %s@%s 用时 %.1fs 目录 %s"
-                       % (user, host, time.time() - t0, pick))
+                applog("连接成功 %s@%s 用时 %.1fs 目录 %s%s"
+                       % (user, host, time.time() - t0, pick,
+                          "" if any(d["path"] == pick and d["valid"] for d in details)
+                          else "（无配置，需手动指定）"))
                 applog("  候选目录：" + ("；".join(
                     "%s%s%s" % (d["path"], "(内存盘)" if d["tmp"] else "",
-                                "" if d["valid"] else "(无配置)") for d in details[:8]) or "无"))
+                                "" if d["valid"] else "(无配置)") for d in details[:12]) or "无"))
                 return self._send(200, {"ok": True, "info": info, "groups": groups,
                                         "rules": rules, "base": pick,
                                         "candidates": details})
@@ -1302,9 +1354,23 @@ class Handler(BaseHTTPRequestHandler):
                 R = SESS.get("remote")
                 if R is None:
                     return self._send(400, {"error": "尚未连接设备"})
+                q = shlex.quote(nb)
+                try:
+                    chk, _, _ = R.root(
+                        "if [ -d %s ]; then echo DIR; fi; "
+                        "[ -f %s/configs/ShellCrash.cfg ] && echo CFG; "
+                        "[ -f %s/bin/CrashCore ] && echo CORE" % (q, q, q), 20)
+                except Exception as e:
+                    chk = ""
+                    applog("切换目录校验失败 %s：%s" % (nb, e))
+                if "DIR" not in chk:
+                    return self._send(400, {"error": "设备上不存在目录 " + nb})
+                if "CFG" not in chk and "CORE" not in chk:
+                    return self._send(400, {"error": nb + " 里没有 ShellCrash 的配置文件或安装文件，不像安装目录"})
                 SESS["base"] = nb
                 R._ctrl = None
             cfg_save({"base": nb})
+            applog("切换安装目录 -> %s" % nb)
             return self._send(200, {"ok": True, "base": nb})
 
         if p.startswith("/api/groups"):
@@ -1671,13 +1737,19 @@ hr{border:0;border-top:1px solid var(--line);margin:16px 0}
       <button class="ghost sm" style="margin-left:auto" onclick="scanBase(true)">重新扫描</button>
     </h2>
     <div class="muted" style="margin-bottom:10px">
-      自动识别设备上 ShellCrash 的安装位置（常见为 <code>/etc/ShellCrash</code>，小米路由 / 无线路由多在 <code>/data/ShellCrash</code>）。识别不准可手动切换。
+      按目录里的 <code>configs/ShellCrash.cfg</code>、<code>bin/CrashCore</code> 识别，<b>不看目录名</b>，
+      所以装成 <code>/userdisk/clash</code>、<code>/data/sc</code> 这类自定义名字也能认出来。识别不到可手动填路径。
     </div>
     <div class="row">
       <span class="muted">当前使用</span>
       <code id="baseNow">—</code>
       <select id="basePick" class="f1" style="max-width:420px"></select>
       <button onclick="applyBase()">切换到该目录</button>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <span class="muted">手动指定</span>
+      <input id="baseManual" class="f1" style="max-width:420px" placeholder="例如 /userdisk/clash">
+      <button class="ghost" onclick="applyManual()">使用此路径</button>
     </div>
     <div class="msg" id="baseMsg"></div>
   </div>
@@ -2017,6 +2089,17 @@ async function scanBase(manual){
     renderScan(r.candidates||[],r.current||'');
     if(manual)show('baseMsg','扫描完成：找到 '+r.count+' 个候选，其中 '+r.valid+' 个像有效安装目录。','ok');
   }catch(e){if(manual)show('baseMsg','扫描出错：'+e.message,'err')}
+}
+async function applyManual(){
+  let b=($('baseManual').value||'').trim().replace(/\/+$/,'');
+  if(!b){return show('baseMsg','请填写完整路径，例如 /userdisk/clash','err')}
+  if(b[0]!=='/'){b='/'+b}
+  show('baseMsg','正在切换到 '+b+' …','warn');
+  const r=await api('/api/base',{base:b});
+  if(!r.ok){show('baseMsg',r.error||'切换失败','err');return}
+  $('baseNow').textContent=b;
+  try{await loadAll()}catch(e){}
+  show('baseMsg','已切换到 '+b+'。','ok');
 }
 async function applyBase(){
   const b=$('basePick').value;
