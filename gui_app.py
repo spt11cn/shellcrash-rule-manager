@@ -41,7 +41,7 @@ except Exception:  # pragma: no cover
     webview = None
 
 APP_NAME = "ShellCrash 规则管理器"
-VERSION = "2.9"
+VERSION = "2.10"
 PORT_BASE = 8801
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
